@@ -1,6 +1,5 @@
 from rest_framework import serializers
 from .models import Product
-from django.conf import settings
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -12,13 +11,19 @@ class ProductSerializer(serializers.ModelSerializer):
 
         name = str(obj.image)  # e.g. "products/bi8lcz0ijwraapmkhzuf"
 
-        # If it's already a full URL, return as-is
+        # Already a full URL: return as-is
         if name.startswith('http'):
             return name
 
-        # Build full Cloudinary URL from the public_id
-        cloud_name = settings.CLOUDINARY_STORAGE.get('CLOUD_NAME')
-        return f"https://res.cloudinary.com/{cloud_name}/image/upload/{name}"
+        # Let the active storage backend build the correct address
+        url = obj.image.url
+
+        # Local-storage fallback: turn "/media/..." into a full URL
+        request = self.context.get('request')
+        if request and url.startswith('/'):
+            return request.build_absolute_uri(url)
+
+        return url
 
     class Meta:
         model = Product
@@ -32,4 +37,3 @@ class ProductSerializer(serializers.ModelSerializer):
             'created_at',
             'image_url',
         ]
-

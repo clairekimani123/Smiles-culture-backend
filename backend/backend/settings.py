@@ -4,19 +4,25 @@ from dotenv import load_dotenv
 import cloudinary
 import cloudinary.uploader
 import cloudinary.api
+import dj_database_url
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.environ.get(
-    'SECRET_KEY',
-    'django-insecure-%+n_x)ka@@da4s0%l#ly_f-e1l(6cbpmv+&36l-rsb57k$(3wf'
-)
-
+# Render sets RENDER automatically; locally it's absent, so DEBUG is on
 DEBUG = 'RENDER' not in os.environ
 
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = 'django-insecure-local-dev-key-change-me'
+    else:
+        raise RuntimeError('SECRET_KEY must be set in production.')
+
 ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+if DEBUG:
+    ALLOWED_HOSTS.append('.ngrok-free.app')   # tunnel for local M-Pesa callbacks
 
 RENDER_EXTERNAL_HOSTNAME = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
 if RENDER_EXTERNAL_HOSTNAME:
@@ -32,6 +38,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'cloudinary_storage',
     'corsheaders',
     'rest_framework',
     'rest_framework_simplejwt',
@@ -39,8 +46,8 @@ INSTALLED_APPS = [
     'orders',
     'mpesa',
     'django_extensions',
-    'cloudinary_storage',  # must be before django.contrib.staticfiles
     'cloudinary',
+    'anymail',
 ]
 
 MIDDLEWARE = [
@@ -49,13 +56,11 @@ MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
-    # 'django.middleware.csrf.CsrfViewMiddleware',
+    # 'django.middleware.csrf.CsrfViewMiddleware',   # TODO after launch: re-enable and test admin login
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
-
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
 
 ROOT_URLCONF = 'backend.urls'
 
@@ -76,11 +81,16 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'backend.wsgi.application'
 
+# ---- Database ----
+# Production: Postgres from DATABASE_URL. Local: your SQLite file, as before.
+if not DEBUG and 'DATABASE_URL' not in os.environ:
+    raise RuntimeError('DATABASE_URL must be set in production (Render disks are wiped on deploy).')
+
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-    }
+    'default': dj_database_url.config(
+        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+        conn_max_age=600,
+    )
 }
 
 REST_FRAMEWORK = {
@@ -100,7 +110,7 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'Africa/Nairobi'
 USE_I18N = True
 USE_TZ = True
 
@@ -109,11 +119,10 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+# ---- CORS / CSRF ----
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
-    "http://127.0.0.1:8000",
-    "https://412e31c49d94.ngrok-free.app",
     "https://smiles-culture.vercel.app",
 ]
 CORS_ALLOW_CREDENTIALS = True
@@ -121,17 +130,21 @@ CORS_ALLOW_CREDENTIALS = True
 CSRF_TRUSTED_ORIGINS = [
     "https://smiles-culture.vercel.app",
     "http://localhost:5173",
-    "https://412e31c49d94.ngrok-free.app",
 ]
+if DEBUG:
+    CSRF_TRUSTED_ORIGINS.append("https://*.ngrok-free.app")
+
+# ---- Production security ----
+if not DEBUG:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 # ---- Cloudinary ----
-# Reads from .env locally and from Render environment variables in production
 CLOUDINARY_STORAGE = {
     'CLOUD_NAME': os.getenv('CLOUDINARY_CLOUD_NAME'),
     'API_KEY': os.getenv('CLOUDINARY_API_KEY'),
     'API_SECRET': os.getenv('CLOUDINARY_API_SECRET'),
 }
-
 
 cloudinary.config(
     cloud_name=os.getenv('CLOUDINARY_CLOUD_NAME'),
@@ -139,11 +152,40 @@ cloudinary.config(
     api_secret=os.getenv('CLOUDINARY_API_SECRET'),
     secure=True  # forces https:// URLs
 )
-DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
+
+STORAGES = {
+    "default": {
+        "BACKEND": "cloudinary_storage.storage.MediaCloudinaryStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+        "LOCATION": "django_cache",
+    }
+}
 
 # ---- M-Pesa ----
 MPESA_CONSUMER_KEY = os.getenv("MPESA_CONSUMER_KEY")
 MPESA_CONSUMER_SECRET = os.getenv("MPESA_CONSUMER_SECRET")
 MPESA_SHORTCODE = os.getenv("MPESA_SHORTCODE")
 MPESA_PASSKEY = os.getenv("MPESA_PASSKEY")
-MPESA_CALLBACK_URL = os.getenv("MPESA_CALLBACK_URL", "https://smiles-culture-backend-8.onrender.com/api/mpesa-callback/")
+MPESA_CALLBACK_URL = os.getenv("MPESA_CALLBACK_URL", "https://smiles-culture-backend-8.onrender.com/api/mpesa/callback/")
+MPESA_ENV = os.getenv("MPESA_ENV", "sandbox")
+
+# ---- Email ----
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
+OWNER_EMAIL = os.getenv("OWNER_EMAIL", "")   # where the designer's alerts go
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "Smiles Culture <no-reply@example.com>")
+
+if os.getenv("BREVO_API_KEY"):
+    EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+    ANYMAIL = {"BREVO_API_KEY": os.getenv("BREVO_API_KEY")}
+else:
+    # Local dev: emails are printed in the runserver terminal
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
