@@ -39,3 +39,12 @@ htmlcov/
 
 # Misc
 .vercel
+# --- added before first deploy ---
+venv/
+__pycache__/
+*.pyc
+.env
+*.sqlite3
+staticfiles/
+/backend/products/
+media/
