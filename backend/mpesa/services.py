@@ -1,15 +1,19 @@
-# backend/mpesa/services.py
-from decimal import Decimal
+import logging
+
 from django.db import transaction
-from orders.models import Order
+
 from orders.services import (
-    handle_paid_order,                 # ← the function from Part 2.8 below
+    handle_paid_order,
     handle_deposit_paid,
     handle_balance_paid,
 )
+from .models import MpesaTransaction
+
+logger = logging.getLogger(__name__)
 
 
-def _on_payment_success(txn):
+def on_payment_success(txn):
+    """Apply a confirmed payment to its order."""
     order = txn.order
     if txn.purpose == "deposit":
         handle_deposit_paid(order, txn.amount)
@@ -19,7 +23,65 @@ def _on_payment_success(txn):
         handle_paid_order(order)
 
 
-def _on_payment_failed(txn, reason):
-    # Order stays in whatever "awaiting payment" state it was — frontend shows error,
-    # user can retry. Don't mutate the order; the transaction carries the failure.
-    pass
+def on_payment_failed(txn, reason: str):
+    """Order status is untouched — the customer can retry."""
+    logger.info(
+        "Payment failed for order %s (%s): %s",
+        txn.order_id, txn.checkout_request_id, reason,
+    )
+
+
+def _to_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
+
+
+def finalize_transaction(checkout_request_id, *, result_code, result_desc="",
+                         raw=None, receipt=""):
+    """
+    The ONE place a transaction moves out of INITIATED.
+    Used by the Daraja callback AND the status-query fallback; the row lock
+    plus the status check mean whichever arrives second is a harmless no-op.
+    """
+    code = _to_int(result_code)
+
+    # Stage 1 — record the fact. Committed on its own, whatever happens next.
+    with transaction.atomic():
+        txn = (
+            MpesaTransaction.objects
+            .select_for_update()
+            .select_related("order")
+            .get(checkout_request_id=checkout_request_id)
+        )
+        if txn.status != MpesaTransaction.Status.INITIATED:
+            return txn  # already handled by the other path
+
+        txn.result_code = code
+        txn.result_desc = result_desc
+        if raw is not None:
+            txn.raw_callback = raw
+
+        if code == 0:
+            txn.status = MpesaTransaction.Status.SUCCESS
+            txn.mpesa_receipt = receipt or ""
+        elif code == 1037:
+            txn.status = MpesaTransaction.Status.TIMEOUT
+        else:
+            txn.status = MpesaTransaction.Status.FAILED
+        txn.save()
+
+    # Stage 2 — act on it. A bug here must never un-record a payment.
+    try:
+        with transaction.atomic():
+            if code == 0:
+                on_payment_success(txn)
+            else:
+                on_payment_failed(txn, result_desc or "failed")
+    except Exception:
+        logger.exception(
+            "Transaction %s recorded as %s but the order update failed",
+            txn.checkout_request_id, txn.status,
+        )
+    return txn
